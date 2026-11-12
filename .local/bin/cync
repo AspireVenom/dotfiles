@@ -1,0 +1,366 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["pycync==0.6.1"]
+# ///
+"""cync - control Cync (GE) lights from the terminal via pycync (Cync cloud).
+
+usage:
+  cync login                         log in (email, password, emailed 2FA code)
+  cync logout                        delete saved token
+  cync list                          show homes / rooms / groups / devices
+  cync colors                        show named colors
+  cync presets                       show presets
+  cync PRESET                        run preset from ~/.config/cync/presets.json
+  cync [TARGET] ACTION [ARG] ...     control lights
+
+TARGET  room, group, or device name (case-insensitive, unique substring ok).
+        Omit or use "all" for every device.
+ACTION  on | off | color <name|#hex|r,g,b> | bright <0-100> | temp <1-100>
+        Actions chain left to right: cync bedroom on color crimson bright 60
+
+flags:  -v  debug logging
+"""
+
+import asyncio
+import getpass
+import json
+import logging
+import os
+import re
+import shlex
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import aiohttp
+from pycync import Auth, Cync, User
+from pycync.devices.capabilities import CyncCapability as Cap
+from pycync.exceptions import (AuthFailedError, CyncError, NoHubConnectedError,
+                               TwoFactorRequiredError, UnsupportedCapabilityError)
+
+CONF_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "cync"
+TOKEN_FILE = CONF_DIR / "auth.json"
+PRESETS_FILE = CONF_DIR / "presets.json"
+CMD_TIMEOUT = 20  # seconds to wait for a Wi-Fi hub device + send
+
+COLORS = {
+    "red": (255, 0, 0), "crimson": (220, 20, 60), "rose": (255, 0, 90),
+    "orange": (255, 100, 0), "amber": (255, 170, 0), "yellow": (255, 220, 0),
+    "lime": (150, 255, 0), "green": (0, 255, 0), "mint": (0, 255, 120),
+    "teal": (0, 200, 160), "cyan": (0, 255, 255), "sky": (0, 150, 255),
+    "blue": (0, 0, 255), "indigo": (75, 0, 255), "purple": (140, 0, 255),
+    "violet": (200, 0, 255), "magenta": (255, 0, 255), "pink": (255, 60, 160),
+    "white": (255, 255, 255),
+}
+
+# action -> (number of args, required capability)
+ACTIONS = {
+    "on": (0, Cap.ON_OFF), "off": (0, Cap.ON_OFF),
+    "color": (1, Cap.RGB_COLOR), "colour": (1, Cap.RGB_COLOR),
+    "bright": (1, Cap.DIMMING), "brightness": (1, Cap.DIMMING),
+    "temp": (1, Cap.CCT_COLOR),
+}
+METHODS = {"on": "turn_on", "off": "turn_off", "color": "set_rgb", "colour": "set_rgb",
+           "bright": "set_brightness", "brightness": "set_brightness", "temp": "set_color_temp"}
+
+
+def die(msg: str, code: int = 1):
+    print(f"cync: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+# ---------- arg parsing ----------
+
+def parse_color(s: str) -> tuple[int, int, int]:
+    k = s.lower()
+    if k in COLORS:
+        return COLORS[k]
+    if m := re.fullmatch(r"#?([0-9a-f]{6})", k):
+        h = m.group(1)
+        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+    if m := re.fullmatch(r"#?([0-9a-f]{3})", k):
+        return tuple(int(c * 2, 16) for c in m.group(1))
+    if m := re.fullmatch(r"(\d{1,3}),(\d{1,3}),(\d{1,3})", k):
+        rgb = tuple(int(x) for x in m.groups())
+        if all(0 <= v <= 255 for v in rgb):
+            return rgb
+    die(f"bad color '{s}' (name, #rrggbb, or r,g,b). See: cync colors")
+
+
+def parse_int(s: str, lo: int, hi: int, what: str) -> int:
+    try:
+        v = int(s)
+    except ValueError:
+        v = None
+    if v is None or not lo <= v <= hi:
+        die(f"{what} must be {lo}-{hi}, got '{s}'")
+    return v
+
+
+def parse_actions(words: list[str]) -> tuple[str, list[tuple[str, object]]]:
+    first = next((i for i, w in enumerate(words) if w.lower() in ACTIONS), None)
+    if first is None:
+        die("no action given (on/off/color/bright/temp). Try: cync --help")
+    target = " ".join(words[:first]) or "all"
+    acts, i = [], first
+    while i < len(words):
+        name = words[i].lower()
+        if name not in ACTIONS:
+            die(f"unknown action '{words[i]}'")
+        nargs = ACTIONS[name][0]
+        if nargs and i + 1 >= len(words):
+            die(f"'{name}' needs a value")
+        raw = words[i + 1] if nargs else None
+        match name:
+            case "color" | "colour":
+                arg = parse_color(raw)
+            case "bright" | "brightness":
+                arg = parse_int(raw, 0, 100, "brightness")
+            case "temp":
+                arg = parse_int(raw, 1, 100, "temp")
+            case _:
+                arg = None
+        acts.append((name, arg))
+        i += 1 + nargs
+    return target, acts
+
+
+# ---------- token storage ----------
+
+def save_user(user: User, email: str | None):
+    CONF_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = TOKEN_FILE.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({
+            "email": email, "user_id": user.user_id, "authorize": user.authorize,
+            "access_token": user.access_token, "refresh_token": user.refresh_token,
+            "expires_at": user.expires_at,
+        }, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, TOKEN_FILE)
+
+
+def load_user() -> tuple[User, str | None]:
+    try:
+        d = json.loads(TOKEN_FILE.read_text())
+        return User(d["access_token"], d["refresh_token"], d["authorize"], d["user_id"],
+                    expires_at=d["expires_at"]), d.get("email")
+    except FileNotFoundError:
+        die("not logged in. Run `cync login` in a terminal.")
+    except (KeyError, ValueError):
+        die(f"corrupt token file {TOKEN_FILE}. Run `cync login`.")
+
+
+@asynccontextmanager
+async def connect():
+    user, email = load_user()
+    async with aiohttp.ClientSession() as session:
+        auth = Auth(session, user=user, username=email)
+        try:
+            cync = await Cync.create(auth)
+        except AuthFailedError:
+            die("session expired. Run `cync login` in a terminal.")
+        except CyncError as e:
+            die(f"Cync API error: {e}")
+        try:
+            yield cync
+        finally:
+            save_user(auth.user, email)  # access token may have been refreshed
+            try:
+                await asyncio.wait_for(cync.shut_down(), 3)
+            except Exception:
+                pass
+
+
+# ---------- commands ----------
+
+async def cmd_login():
+    if not sys.stdin.isatty():
+        die("login needs an interactive terminal")
+    email = input("Cync email: ").strip()
+    password = getpass.getpass("Cync password: ")
+    async with aiohttp.ClientSession() as session:
+        auth = Auth(session, username=email, password=password)
+        try:
+            user = await auth.login()
+        except TwoFactorRequiredError:
+            code = input("2FA code (sent to your email): ").strip()
+            try:
+                user = await auth.login(code)
+            except AuthFailedError as e:
+                die(f"login failed: {e}")
+        except CyncError as e:
+            die(f"login failed: {e}")
+    save_user(user, email)
+    print(f"logged in. token saved to {TOKEN_FILE}")
+
+
+def caps_str(d) -> str:
+    flags = [("rgb", Cap.RGB_COLOR), ("dim", Cap.DIMMING), ("temp", Cap.CCT_COLOR),
+             ("hub", Cap.CAN_ACT_AS_WIFI_PROXY)]
+    return ",".join(n for n, c in flags if c in d.capabilities)
+
+
+async def cmd_list():
+    async with connect() as cync:
+        def dev_line(d, indent):
+            online = "online" if d.is_online else "offline"
+            print(f"{indent}- {d.name}  [{d.device_type.name.lower()}] {online} {caps_str(d)}")
+
+        for home in cync.get_homes():
+            print(f"home: {home.name}")
+            for room in home.rooms:
+                print(f"  room: {room.name}")
+                for g in room.groups:
+                    print(f"    group: {g.name}")
+                    for d in g.devices:
+                        dev_line(d, "      ")
+                for d in room.devices:
+                    dev_line(d, "    ")
+            if home.global_devices:
+                print("  (no room)")
+                for d in home.global_devices:
+                    dev_line(d, "    ")
+
+
+def resolve(cync, target: str):
+    homes = cync.get_homes()
+    t = target.strip().lower()
+    if t in ("all", "*", "everything"):
+        return "all", [d for h in homes for d in h.get_flattened_device_list()]
+
+    cands = []  # (rank, kind, name, devices)
+    for h in homes:
+        for r in h.rooms:
+            cands.append((0, "room", r.name, r.devices + [d for g in r.groups for d in g.devices]))
+            cands += [(1, "group", g.name, list(g.devices)) for g in r.groups]
+        cands += [(2, "device", d.name, [d]) for d in h.get_flattened_device_list()]
+        cands.append((3, "home", h.name, h.get_flattened_device_list()))
+
+    matches = [c for c in cands if c[2].lower() == t]
+    if matches:
+        best = min(c[0] for c in matches)
+        matches = [c for c in matches if c[0] == best]
+    else:
+        matches = [c for c in cands if t in c[2].lower()]
+    if not matches:
+        die(f"no room/group/device matches '{target}'. See: cync list")
+    if len(matches) > 1:
+        opts = "\n  ".join(f"{c[1]}: {c[2]}" for c in matches)
+        die(f"'{target}' is ambiguous:\n  {opts}")
+    _, kind, name, devs = matches[0]
+    return f"{kind} '{name}'", devs
+
+
+async def run_action(dev, name: str, arg):
+    method = getattr(dev, METHODS[name], None)
+    if method is None or ACTIONS[name][1] not in dev.capabilities:
+        return "unsupported"
+    try:
+        coro = method() if arg is None else method(arg)
+        await asyncio.wait_for(coro, CMD_TIMEOUT)
+        return "ok"
+    except UnsupportedCapabilityError:
+        return "unsupported"
+    except (TimeoutError, NoHubConnectedError):
+        return "nohub"
+
+
+async def apply(label: str, devs: list, acts: list[tuple[str, object]]) -> bool:
+    """Run chained actions on devs. Returns False if an action fit none of them."""
+    ok = True
+    for idx, (name, arg) in enumerate(acts):
+        if idx:
+            await asyncio.sleep(0.2)  # let the mesh settle between chained actions
+        results = await asyncio.gather(*(run_action(d, name, arg) for d in devs))
+        if "nohub" in results:
+            die("no Wi-Fi Cync device answered. Need at least one Wi-Fi device "
+                "(bulb/plug/bridge) online to reach the Bluetooth mesh.")
+        skipped = [d.name for d, r in zip(devs, results) if r == "unsupported"]
+        if skipped and len(skipped) == len(devs):
+            print(f"cync: '{name}' not supported by {label}", file=sys.stderr)
+            ok = False
+        elif skipped:
+            print(f"cync: '{name}' skipped (unsupported): {', '.join(skipped)}", file=sys.stderr)
+    n = len(devs)
+    print(f"{label}: {' '.join(a if v is None else f'{a} {v}' for a, v in acts)} "
+          f"({n} device{'s' if n != 1 else ''})")
+    return ok
+
+
+async def cmd_control(lines: list[list[str]]):
+    jobs = [parse_actions(words) for words in lines]  # validate everything before connecting
+    async with connect() as cync:
+        resolved = [(*resolve(cync, target), acts) for target, acts in jobs]
+        for label, devs, _ in resolved:
+            if not devs:
+                die(f"{label} has no devices")
+        ok = True
+        for label, devs, acts in resolved:
+            ok &= await apply(label, devs, acts)
+        await asyncio.sleep(0.5)  # flush writes before disconnect
+    if not ok:
+        sys.exit(1)
+
+
+def load_presets() -> dict[str, list[str]]:
+    try:
+        data = json.loads(PRESETS_FILE.read_text())
+    except FileNotFoundError:
+        return {}
+    except ValueError as e:
+        die(f"bad JSON in {PRESETS_FILE}: {e}")
+    if not isinstance(data, dict):
+        die(f"{PRESETS_FILE} must be a JSON object")
+    presets = {}
+    for name, cmds in data.items():
+        cmds = [cmds] if isinstance(cmds, str) else cmds
+        if not isinstance(cmds, list) or not all(isinstance(c, str) for c in cmds):
+            die(f"preset '{name}' in {PRESETS_FILE} must be a string or list of strings")
+        presets[name.lower()] = cmds
+    return presets
+
+
+def main():
+    args = sys.argv[1:]
+    level = logging.CRITICAL
+    if "-v" in args:
+        args.remove("-v")
+        level = logging.DEBUG
+    logging.basicConfig(level=level, format="%(levelname)s %(name)s: %(message)s")
+
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    match args[0].lower():
+        case "login":
+            asyncio.run(cmd_login())
+        case "logout":
+            TOKEN_FILE.unlink(missing_ok=True)
+            print("logged out")
+        case "list" | "ls":
+            asyncio.run(cmd_list())
+        case "colors" | "colours":
+            for k, (r, g, b) in COLORS.items():
+                print(f"\x1b[48;2;{r};{g};{b}m    \x1b[0m {k:8} #{r:02x}{g:02x}{b:02x}")
+        case "presets":
+            for name, cmds in load_presets().items():
+                print(f"{name}:")
+                for c in cmds:
+                    print(f"  {c}")
+        case _:
+            presets = load_presets()
+            if len(args) == 1 and args[0].lower() in presets:
+                lines = [shlex.split(c) for c in presets[args[0].lower()]]
+            else:
+                lines = [args]
+            try:
+                asyncio.run(cmd_control(lines))
+            except KeyboardInterrupt:
+                sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

@@ -19,6 +19,7 @@
 # Secrets (adjust as needed)
 .ssh/
 .gnupg/
+.config/cync/auth.json
 
 # App data not meant for dotfiles
 .config/spotify/

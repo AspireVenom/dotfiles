@@ -67,6 +67,7 @@ torbrowser-launcher
 ttf-cascadia-mono-nerd
 ttf-nerd-fonts-symbols
 usbmuxd
+uv
 voxtype-bin
 walker
 wget

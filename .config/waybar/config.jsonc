@@ -61,8 +61,9 @@
   "custom/update": {
     "format": "",
     "exec": "omarchy-update-available",
-    "on-click": "omarchy-launch-floating-terminal-with-presentation omarchy-update",
-    "tooltip-format": "Omarchy update available",
+    // Goes through the update hold: only notifies while aspire-update-hold is on (Hyprland Lua port pending)
+    "on-click": "aspire-update-hold launch",
+    "tooltip-format": "Omarchy update available (held: aspire-update-hold)",
     "signal": 7,
     "interval": 3600,
   },

@@ -32,3 +32,14 @@ open() ( xdg-open "$@" >/dev/null 2>&1 & )
 
 # mkdir + cd
 mkcd() { mkdir -p "$1" && cd "$1"; }
+
+# Omarchy updates go through the hold while the Hyprland Lua port is pending (aspire-update-hold).
+# Only bare `omarchy update` / -y / --force is caught; subcommands like `omarchy update firmware` pass through.
+omarchy() {
+  if [[ $1 == update && ( $# == 1 || $2 == (-y|--force) ) ]]; then
+    aspire-update-hold update "${@:2}"
+  else
+    command omarchy "$@"
+  fi
+}
+omarchy-update() { aspire-update-hold update "$@"; }

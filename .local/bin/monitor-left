@@ -1,0 +1,45 @@
+#!/bin/bash
+# Toggle the left monitor (ASUS ROG XG27AQDMG) in/out of Hyprland.
+# It is also cabled to another computer: "off" stops this PC driving it so the
+# monitor's input can go to the other machine, and its workspaces move to the
+# remaining screens. State is a flag in Omarchy's toggle dir (sourced last by
+# hyprland.conf), so it survives config reloads and reboots.
+#
+#   monitor-left [toggle|on|off|status]   (default: toggle)
+
+DESC="ASUSTek COMPUTER INC XG27AQDMG"
+FLAG_DIR="$HOME/.local/state/omarchy/toggles/hypr"
+FLAG="$FLAG_DIR/left-monitor-disable.conf"
+
+is_off() { [[ -f $FLAG ]]; }
+
+others_active() {
+  hyprctl monitors -j | jq -e --arg d "$DESC" '[.[] | select(.disabled | not) | select(.description | startswith($d) | not)] | length > 0' >/dev/null
+}
+
+off() {
+  is_off && return 0
+  if ! others_active; then
+    notify-send -u low "󰍹    Can't disable the only active display"
+    exit 1
+  fi
+  mkdir -p "$FLAG_DIR"
+  echo "monitor = desc:$DESC, disable" >"$FLAG"
+  hyprctl reload >/dev/null
+  notify-send -u low "󰍹    Left monitor (ROG) off" "Free for the other computer"
+}
+
+on() {
+  is_off || return 0
+  rm -f "$FLAG"
+  hyprctl reload >/dev/null
+  notify-send -u low "󰍹    Left monitor (ROG) on" "Switch its input to this PC if it stays dark"
+}
+
+case "${1:-toggle}" in
+  on) on ;;
+  off) off ;;
+  toggle) if is_off; then on; else off; fi ;;
+  status) if is_off; then echo off; else echo on; fi ;;
+  *) echo "Usage: $(basename "$0") [toggle|on|off|status]" >&2; exit 1 ;;
+esac

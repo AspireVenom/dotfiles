@@ -1,0 +1,129 @@
+#!/bin/bash
+# aspire-update-hold: freeze the desktop stack until the Hyprland 0.57 Lua port is done.
+#
+# Three things can replace this setup in one go:
+#   - `pacman -Syu` pulls Hyprland 0.57 (Lua config only; hyprland.conf is ignored without an error), stock aquamarine
+#     over the patched DP-hotplug build, and a new NVIDIA driver plus a kernel the held driver may not build on.
+#   - `omarchy update` git-pulls Omarchy master (4.x, Lua defaults) before `pacman -Syyu --noconfirm`, and
+#     --noconfirm answers yes when another package pulls in an ignored one.
+#   - Switching update channel overwrites /etc/pacman.conf (dropping this hold) and runs `pacman -Syyuu --noconfirm`.
+#
+# `on` adds an IgnorePkg block to pacman.conf. While it's there, `update` and `launch` refuse to start Omarchy's
+# updater; the Waybar update button, the Omarchy menu (Update > Omarchy / Channel) and `omarchy update` in zsh all
+# go through here.
+#
+#   aspire-update-hold status          hold state, what pacman ignores, installed versions
+#   aspire-update-hold on [hypr]       add the IgnorePkg block (asks for sudo). Default holds everything below;
+#                                      'hypr' holds only the Hyprland stack, so NVIDIA and the kernel can be
+#                                      upgraded first and tested on the 0.56 desktop before the Quattro move
+#   aspire-update-hold off             remove the block
+#   aspire-update-hold update [-y]     run omarchy-update unless held; --force runs it anyway
+#   aspire-update-hold launch [cmd]    for Waybar/menu: notify if held, else open cmd (default omarchy-update)
+#                                      in a floating terminal
+set -euo pipefail
+
+CONF="${ASPIRE_PACMAN_CONF:-/etc/pacman.conf}"
+BEGIN="# >>> aspire-update-hold"
+END="# <<< aspire-update-hold"
+
+# hypr*       Hyprland 0.56.2 links exact sonames of hyprutils/hyprlang/hyprgraphics/hyprcursor/hyprwire, and
+#             hyprlock/hyprtoolkit share them, so the family only moves together.
+# aquamarine  patched build with the DP hotplug fix (0.15.0.r6.g3c3292c).
+# nvidia      610.57.04 is the last driver verified on these DP monitors; lib32-nvidia-utils pins nvidia-utils=610.57.04.
+# linux       the 610 DKMS module is only known to build on 7.2.x.
+# libjxl      0.13 drops libjxl.so=0.12, which held hyprgraphics 0.5 links (found by a dry-run -Su on 2026-12-11).
+#             If pacman later refuses with "breaks dependency ... required by hypr...", hold that library here too
+#             or do the port.
+HYPR_HELD=('hypr*' aquamarine xdg-desktop-portal-hyprland libjxl)
+GPU_HELD=(nvidia-open-dkms nvidia-utils nvidia-settings opencl-nvidia lib32-nvidia-utils linux linux-headers)
+
+die() { echo "aspire-update-hold: $*" >&2; exit 1; }
+held() { grep -qxF "$BEGIN" "$CONF"; }
+
+write_conf() { # write_conf <new file>: parse-check, back up the current file, install
+  pacman-conf --config "$1" >/dev/null || die "pacman-conf rejected the new config; $CONF left unchanged"
+  if [[ -w $CONF ]]; then
+    cp "$CONF" "$CONF.bak-hold"
+    install -m 644 "$1" "$CONF"
+  else
+    sudo cp "$CONF" "$CONF.bak-hold"
+    sudo install -m 644 -o root -g root "$1" "$CONF"
+  fi
+}
+
+case "${1:-status}" in
+status)
+  if held; then echo "Hold: ON ($CONF)"; else echo "Hold: OFF ($CONF)"; fi
+  echo "pacman ignores: $(pacman-conf --config "$CONF" IgnorePkg | tr '\n' ' ')"
+  echo
+  pacman -Q | grep -E '^(hypr|aquamarine |xdg-desktop-portal-hyprland |nvidia-|opencl-nvidia |lib32-nvidia-utils |linux |linux-headers )' || true
+  ;;
+
+on)
+  case "${2:-all}" in
+  all) HELD=("${HYPR_HELD[@]}" "${GPU_HELD[@]}") ;;
+  hypr) HELD=("${HYPR_HELD[@]}") ;;
+  *) die "usage: aspire-update-hold on [hypr]" ;;
+  esac
+  line="IgnorePkg = ${HELD[*]}"
+  if held && grep -qxF "$line" "$CONF"; then echo "Hold is already on: ${HELD[*]}"; exit 0; fi
+  grep -q '^HoldPkg' "$CONF" || die "no HoldPkg line in $CONF to anchor the block under [options]"
+  tmp=$(mktemp)
+  trap 'rm -f "$tmp"' EXIT
+  # Drop any existing block first, so switching between the full and hypr-only hold is one write
+  BLOCK="$BEGIN
+# Frozen until the Hyprland Lua port. 'aspire-update-hold off' removes this block.
+$line
+$END" awk -v b="$BEGIN" -v e="$END" '
+    $0 == b { skip = 1 }
+    !skip { print }
+    !skip && /^HoldPkg/ && !done { print ENVIRON["BLOCK"]; done = 1 }
+    $0 == e { skip = 0 }' "$CONF" >"$tmp"
+  write_conf "$tmp"
+  pacman-conf --config "$CONF" IgnorePkg | grep -qxF 'hypr*' || die "block written but pacman doesn't see it; check $CONF"
+  echo "Hold on. pacman now ignores: ${HELD[*]}"
+  ;;
+
+off)
+  held || { echo "Hold is already off."; exit 0; }
+  tmp=$(mktemp)
+  trap 'rm -f "$tmp"' EXIT
+  awk -v b="$BEGIN" -v e="$END" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' "$CONF" >"$tmp"
+  write_conf "$tmp"
+  echo "Hold off. Backup of the held config: $CONF.bak-hold"
+  ;;
+
+update)
+  shift
+  force=0 args=()
+  for a in "$@"; do
+    if [[ $a == --force ]]; then force=1; else args+=("$a"); fi
+  done
+  if held && ((!force)); then
+    cat >&2 <<EOF
+Omarchy update is on hold until the Hyprland 0.57 Lua port.
+  It would git-pull Omarchy 4.x and run 'pacman -Syyu --noconfirm', replacing this desktop's config.
+
+  Other packages:  sudo pacman -Syu   (answer n to any "is in IgnorePkg/IgnoreGroup. Install anyway?")
+                   Not 'omarchy update': it pulls Omarchy 4 regardless of the hold.
+  Run it anyway:   omarchy update --force
+  Lift the hold:   aspire-update-hold off
+EOF
+    exit 1
+  fi
+  exec omarchy-update "${args[@]}"
+  ;;
+
+launch)
+  cmd="${2:-omarchy-update}"
+  if held; then
+    notify-send -u normal "Omarchy update on hold" "Paused until the Hyprland Lua port.\nLift it with: aspire-update-hold off"
+  else
+    # Unquoted on purpose: same word splitting as omarchy-menu's present_terminal
+    # shellcheck disable=SC2086
+    exec omarchy-launch-floating-terminal-with-presentation $cmd
+  fi
+  ;;
+
+*) die "usage: aspire-update-hold [status|on [hypr]|off|update [-y] [--force]|launch [cmd]]" ;;
+esac

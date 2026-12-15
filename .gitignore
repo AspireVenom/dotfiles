@@ -37,7 +37,7 @@
 .DS_Store
 Thumbs.db
 
-# Backups made by Omarchy, editors and Claude
+# Backups made by Omarchy and editors
 *.bak*
 *.orig
 
